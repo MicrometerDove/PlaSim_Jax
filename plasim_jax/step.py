@@ -83,22 +83,25 @@ def _step2cal30_jax(kstep: jax.Array, cfg: PlasimConfig):
     ntspd = cfg.ntspd
     dpy = cfg.n_days_per_year
     dpm = cfg.n_days_per_month
-    sol_i = int(round(cfg.solar_day))
     idall = kstep // ntspd
     doy_0 = idall % dpy
     imon = doy_0 // dpm + 1
     iday = doy_0 % dpm + 1
     ndoy = (doy_0 + 1).astype(jnp.float64)
     istp = kstep % ntspd
-    imin_tot = (istp * sol_i) // (ntspd * 60)
-    zmins = imin_tot.astype(jnp.float64)
+    zmins = jnp.floor(istp.astype(jnp.float64) * (cfg.solar_day / (float(ntspd) * 60.0)))
     return imon, iday, ndoy, zmins
 
 
 def _momint_jax(kstep: jax.Array, cfg: PlasimConfig):
     """Exact ``calmod::momint`` returning 1-based ``dalbcl`` indices ``(jm1, jm2, pweight)``."""
-    imon, iday, _, zmins = _step2cal30_jax(kstep, cfg)
-    zday = iday.astype(jnp.float64) + (zmins * 60.0) / cfg.solar_day
+    if cfg.nperpetual > 0:
+        doy_0 = (cfg.nperpetual - 1) % cfg.n_days_per_year
+        imon = jnp.int32(doy_0 // cfg.n_days_per_month + 1)
+        zday = jnp.asarray(float(doy_0 % cfg.n_days_per_month + 1), dtype=jnp.float64)
+    else:
+        imon, iday, _, zmins = _step2cal30_jax(kstep, cfg)
+        zday = iday.astype(jnp.float64) + (zmins * 60.0) / cfg.solar_day
     zmeda = 0.5 * (cfg.n_days_per_month + 1.0)
     kmonb = jnp.where(zday > zmeda, imon + 1, imon - 1)
     pweight = jnp.abs(zday - zmeda) / (2.0 * zmeda - 1.0)
@@ -344,13 +347,18 @@ def _plasim_step_impl(
 
     # 3c. Radiation (solar geometry, ozone, SW, LW, heating tendencies)
     _, _, zcday, zmins = _step2cal30_jax(state.nstep, cfg)
+    zcday_sol = jnp.asarray(float(cfg.nperpetual), dtype=jnp.float64) if cfg.nperpetual > 0 else zcday
+    if cfg.tidal_lock:
+        zmins_sol = jnp.asarray(((180.0 - cfg.substellar_lon) % 360.0) * 4.0, dtype=jnp.float64)
+    else:
+        zmins_sol = zmins
     gmu0, gdist2, *_ = rad_solang_core(
-        NHOR, NLON, NLAT, cfg.ncstsol, cfg.ndcycle, cfg.n_days_per_year, 0, zcday, zmins,
+        NHOR, NLON, NLAT, cfg.ncstsol, cfg.ndcycle, cfg.n_days_per_year, 0, zcday_sol, zmins_sol,
         consts.sid, consts.cola, z_h, 1.0,
         C.dawn, C.solclat, C.solcdec, C.eccen, C.obliqr, C.lambm0, C.mvelpp,
     )
     dqo3, *_ = rad_mko3_core(
-        NHOR, L, LP, NLON, NLAT, 1, cfg.n_days_per_year, 0, zcday,
+        NHOR, L, LP, NLON, NLAT, cfg.no3, cfg.n_days_per_year, 0, zcday,
         consts.sid, consts.sigmah, consts.dsigma, dp, dt, z_lh,
         C.ga, C.gascon, C.a0o3, C.a1o3, C.aco3, C.bo3, C.co3, C.toffo3, C.o3scale,
     )
@@ -440,95 +448,104 @@ def _plasim_step_impl(
         dsmelt, dsndch = z_h, z_h
         dalb, drhs = dalb_rad, state.drhs
 
-    # 3f. Sea-ice thermodynamics & mixed-layer ocean
-    sea_m = consts.dls < 0.5
-    xheat_step = jnp.where(sea_m, dshfl + dswfl[LP - 1, :] + dlwfl[LP - 1, :] + dlhfl, 0.0)
-    xprs_step = jnp.where(sea_m, dprs, 0.0)
-
-    if nkits_flag > 0:
-        # During cold-start nkits steps (seamod.f90:183): accumulate sea fluxes, skip ice/ocean step
-        acc_h, acc_p, nacc = sea_acc if sea_acc is not None else (z_h, z_h, 0)
-        new_sea_acc = (acc_h + xheat_step, acc_p + xprs_step, nacc + 1)
+    # 3f. Sea-ice thermodynamics & mixed-layer ocean (skipped on dry planets such as Mars)
+    if cfg.has_ocean is False:
+        new_sea_acc = sea_acc
         xts, xsst, xmld = state.ice_xts, state.ice_xsst, state.ice_xmld
         xicec, xiced, xsnow = state.ice_xicec, state.ice_xiced, state.ice_xsnow
         xicecc, xoheat, ysst = state.ice_xicecc, state.ice_xoheat, state.oce_ysst
-        zsnowold = xsnow
-        xsmelt, xsndch = z_h, z_h
-        # Seamod still updates surface q, albedo, Charnock z0 over sea
         sea_dsst, sea_dts, sea_dqs = state.sea_dsst, state.sea_dts, state.sea_dqs
         dmld, dicec, diced = state.dmld, state.dicec, state.diced
-        dt_sea = jnp.where(sea_m, sea_dts, dt[L, :])
-        dqs_sea = C.rdbrv * C.ra1 * jnp.exp(C.ra2 * (dt_sea - C.tmelt) / (dt_sea - C.ra4)) / dp
-        dqs_sea = dqs_sea / (1.0 - (1.0 / C.rdbrv - 1.0) * dqs_sea)
-        sea_dqs = jnp.where(sea_m, dqs_sea, sea_dqs)
-        dt = dt.at[L, :].set(dt_sea)
-        dq = dq.at[L, :].set(jnp.where(sea_m, dqs_sea, dq[L, :]))
-        zz0 = jnp.maximum(
-            C.charnock * jnp.sqrt(dtaux * dtaux + dtauy * dtauy) * C.gascon * dt_sea / (C.ga * dp),
-            C.dz0sea,
-        )
-        drhs = jnp.where(sea_m, C.drhssea * (1.0 - dicec) + C.drhsice * dicec, drhs)
-        dalb = jnp.where(
-            sea_m,
-            C.albsea * (1.0 - dicec) + dicec * jnp.minimum(C.albice, 0.5 + 0.025 * (273.0 - sea_dts)),
-            dalb,
-        )
-        dz0 = jnp.where(sea_m, zz0 * (1.0 - dicec) + C.dz0ice * dicec, state.dz0)
+        dz0 = state.dz0
     else:
-        new_sea_acc = None
-        if sea_acc is not None:
-            acc_h, acc_p, nacc = sea_acc
-            denom = float(nacc + 1)
-            xheat = (acc_h + xheat_step) / denom
-            xprs = (acc_p + xprs_step) / denom
-        else:
-            xheat = xheat_step
-            xprs = xprs_step
+        sea_m = consts.dls < 0.5
+        xheat_step = jnp.where(sea_m, dshfl + dswfl[LP - 1, :] + dlwfl[LP - 1, :] + dlhfl, 0.0)
+        xprs_step = jnp.where(sea_m, dprs, 0.0)
 
-        zsnowold = jnp.where(consts.ice_xls < 0.5, state.ice_xsnow, 0.0)
-        zicedold = jnp.where(consts.ice_xls < 0.5, state.ice_xiced, 0.0)
-        add_sn = state.ice_xicec >= C.cicemin
-        xsnow = jnp.where(add_sn, state.ice_xsnow + xprs * C.xdt, state.ice_xsnow)
-        xprs = jnp.where(add_sn, 0.0, xprs)
-        xts, xqmelt, xtsflux, *_ = sea_ice_skintemp_core(
-            NHOR, xheat, state.ice_xsst, state.ice_xiced, xsnow, state.ice_xts, z_h, z_h,
-            C.tmelt, C.crhoi, C.crhosn, C.cpi, C.ckapi, C.ckapsn,
-            C.xdt, C.xmind, C.xmaxd,
-        )
-        xfluxc, xcflux, xcfluxf, *_ = sea_ice_mkcflux_core(
-            NHOR, 0, 1, xheat, state.ice_xsst, xts, state.ice_xiced, xsnow, z_h, z_h, z_h,
-            C.tfreeze, C.crhosn, C.ckapi, C.ckapsn, C.xmind, C.xmaxd,
-        )
-        xprs, xsnow, xcflux, xsmelt, xsmflx, xscflx, xstoi, *_ = sea_ice_subsnow_core(
-            NHOR, consts.ice_xls, state.ice_xicec, state.ice_xiced, xqmelt, xprs, xsnow, xcflux,
-            z_h, z_h, z_h, z_h,
-            C.crhos, C.crhoi, C.clfsn, C.xdt, C.cicemin,
-        )
-        xiced, xicecc, xicec, xsnow, xcflux, ximelt, xsmelt, xsmflx, xsndch, *_ = sea_ice_mkice_and_cap_core(
-            NHOR, consts.ice_xls, consts.ice_xgw, state.ice_xsst, state.ice_xoheat, xscflx, xcfluxf, zicedold,
-            state.ice_xiced, state.ice_xicecc, state.ice_xicec, xsnow, xcflux,
-            z_h, xsmelt, xsmflx, z_h,
-            C.tfreeze, C.crhoi, C.clfi, C.clfsn, C.xdt, C.xmaxd, C.thicec,
-        )
-        yheat = jnp.where(consts.ice_xls < 0.5, xcflux, 0.0)
-        ysst, yiflux, *_ = sea_ocean_mksst_core(
-            NHOR, 1, 0, consts.oce_yls, xiced, yheat, state.oce_ymld, state.oce_ysst, z_h,
-            C.tfreeze, C.crhos, C.cps, C.dtmix,
-        )
-        xsst, xmld, xoheat = ysst, state.oce_ymld, -yiflux
-        (
-            sea_dsst, sea_dts, sea_dqs, dmld, dicec, diced, dsnow, dsmelt, dsndch,
-            drhs, dalb, dz0, dt, dq, *_
-        ) = sea_finalize_core(
-            NHOR, LP, consts.dls, dp, dtaux, dtauy,
-            xts, xsst, xmld, xicec, xiced, xsnow, xsmelt, xsndch, zsnowold,
-            state.sea_dsst, state.sea_dts, state.sea_dqs, state.dmld,
-            state.dicec, state.diced, dsnow, dsmelt, dsndch,
-            drhs, dalb, state.dz0, dt, dq,
-            C.ga, C.gascon, C.rdbrv, C.ra1, C.ra2, C.ra4, C.tmelt,
-            C.albsea, C.albice, C.dz0sea, C.dz0ice, C.drhssea, C.drhsice,
-            C.charnock, C.xdt,
-        )
+        if nkits_flag > 0:
+            # During cold-start nkits steps (seamod.f90:183): accumulate sea fluxes, skip ice/ocean step
+            acc_h, acc_p, nacc = sea_acc if sea_acc is not None else (z_h, z_h, 0)
+            new_sea_acc = (acc_h + xheat_step, acc_p + xprs_step, nacc + 1)
+            xts, xsst, xmld = state.ice_xts, state.ice_xsst, state.ice_xmld
+            xicec, xiced, xsnow = state.ice_xicec, state.ice_xiced, state.ice_xsnow
+            xicecc, xoheat, ysst = state.ice_xicecc, state.ice_xoheat, state.oce_ysst
+            zsnowold = xsnow
+            xsmelt, xsndch = z_h, z_h
+            # Seamod still updates surface q, albedo, Charnock z0 over sea
+            sea_dsst, sea_dts, sea_dqs = state.sea_dsst, state.sea_dts, state.sea_dqs
+            dmld, dicec, diced = state.dmld, state.dicec, state.diced
+            dt_sea = jnp.where(sea_m, sea_dts, dt[L, :])
+            dqs_sea = C.rdbrv * C.ra1 * jnp.exp(C.ra2 * (dt_sea - C.tmelt) / (dt_sea - C.ra4)) / dp
+            dqs_sea = dqs_sea / (1.0 - (1.0 / C.rdbrv - 1.0) * dqs_sea)
+            sea_dqs = jnp.where(sea_m, dqs_sea, sea_dqs)
+            dt = dt.at[L, :].set(dt_sea)
+            dq = dq.at[L, :].set(jnp.where(sea_m, dqs_sea, dq[L, :]))
+            zz0 = jnp.maximum(
+                C.charnock * jnp.sqrt(dtaux * dtaux + dtauy * dtauy) * C.gascon * dt_sea / (C.ga * dp),
+                C.dz0sea,
+            )
+            drhs = jnp.where(sea_m, C.drhssea * (1.0 - dicec) + C.drhsice * dicec, drhs)
+            dalb = jnp.where(
+                sea_m,
+                C.albsea * (1.0 - dicec) + dicec * jnp.minimum(C.albice, 0.5 + 0.025 * (273.0 - sea_dts)),
+                dalb,
+            )
+            dz0 = jnp.where(sea_m, zz0 * (1.0 - dicec) + C.dz0ice * dicec, state.dz0)
+        else:
+            new_sea_acc = None
+            if sea_acc is not None:
+                acc_h, acc_p, nacc = sea_acc
+                denom = float(nacc + 1)
+                xheat = (acc_h + xheat_step) / denom
+                xprs = (acc_p + xprs_step) / denom
+            else:
+                xheat = xheat_step
+                xprs = xprs_step
+
+            zsnowold = jnp.where(consts.ice_xls < 0.5, state.ice_xsnow, 0.0)
+            zicedold = jnp.where(consts.ice_xls < 0.5, state.ice_xiced, 0.0)
+            add_sn = state.ice_xicec >= C.cicemin
+            xsnow = jnp.where(add_sn, state.ice_xsnow + xprs * C.xdt, state.ice_xsnow)
+            xprs = jnp.where(add_sn, 0.0, xprs)
+            xts, xqmelt, xtsflux, *_ = sea_ice_skintemp_core(
+                NHOR, xheat, state.ice_xsst, state.ice_xiced, xsnow, state.ice_xts, z_h, z_h,
+                C.tmelt, C.crhoi, C.crhosn, C.cpi, C.ckapi, C.ckapsn,
+                C.xdt, C.xmind, C.xmaxd,
+            )
+            xfluxc, xcflux, xcfluxf, *_ = sea_ice_mkcflux_core(
+                NHOR, 0, 1, xheat, state.ice_xsst, xts, state.ice_xiced, xsnow, z_h, z_h, z_h,
+                C.tfreeze, C.crhosn, C.ckapi, C.ckapsn, C.xmind, C.xmaxd,
+            )
+            xprs, xsnow, xcflux, xsmelt, xsmflx, xscflx, xstoi, *_ = sea_ice_subsnow_core(
+                NHOR, consts.ice_xls, state.ice_xicec, state.ice_xiced, xqmelt, xprs, xsnow, xcflux,
+                z_h, z_h, z_h, z_h,
+                C.crhos, C.crhoi, C.clfsn, C.xdt, C.cicemin,
+            )
+            xiced, xicecc, xicec, xsnow, xcflux, ximelt, xsmelt, xsmflx, xsndch, *_ = sea_ice_mkice_and_cap_core(
+                NHOR, consts.ice_xls, consts.ice_xgw, state.ice_xsst, state.ice_xoheat, xscflx, xcfluxf, zicedold,
+                state.ice_xiced, state.ice_xicecc, state.ice_xicec, xsnow, xcflux,
+                z_h, xsmelt, xsmflx, z_h,
+                C.tfreeze, C.crhoi, C.clfi, C.clfsn, C.xdt, C.xmaxd, C.thicec,
+            )
+            yheat = jnp.where(consts.ice_xls < 0.5, xcflux, 0.0)
+            ysst, yiflux, *_ = sea_ocean_mksst_core(
+                NHOR, 1, 0, consts.oce_yls, xiced, yheat, state.oce_ymld, state.oce_ysst, z_h,
+                C.tfreeze, C.crhos, C.cps, C.dtmix,
+            )
+            xsst, xmld, xoheat = ysst, state.oce_ymld, -yiflux
+            (
+                sea_dsst, sea_dts, sea_dqs, dmld, dicec, diced, dsnow, dsmelt, dsndch,
+                drhs, dalb, dz0, dt, dq, *_
+            ) = sea_finalize_core(
+                NHOR, LP, consts.dls, dp, dtaux, dtauy,
+                xts, xsst, xmld, xicec, xiced, xsnow, xsmelt, xsndch, zsnowold,
+                state.sea_dsst, state.sea_dts, state.sea_dqs, state.dmld,
+                state.dicec, state.diced, dsnow, dsmelt, dsndch,
+                drhs, dalb, state.dz0, dt, dq,
+                C.ga, C.gascon, C.rdbrv, C.ra1, C.ra2, C.ra4, C.tmelt,
+                C.albsea, C.albice, C.dz0sea, C.dz0ice, C.drhssea, C.drhsice,
+                C.charnock, C.xdt,
+            )
 
     # 3g. Diabatic tendencies -> spectral space (batched 4L rfft + 2L fc2sp)
     gudt = dudt[:L, :] / sr_rcsq[None, :] / C.cv / C.ww + gudt
@@ -574,9 +591,26 @@ def _plasim_step_impl(
         zstt2 = _fc2sp_opt(_gp2fc_jax(zdtdt2, cfg), lp, cfg)
         stt_d = stt_d + zstt1 + zstt2
 
+    # Initial divergence damping countdown for steep orography (plasim.f90:3406-3411, e.g. Mars)
+    if cfg.ndivdamp > 0:
+        n_start_step = cfg.ntspd * (
+            cfg.n_start_year * cfg.n_days_per_year
+            + (cfg.n_start_month - 1) * cfg.n_days_per_month
+        )
+        if nkits_flag > 0:
+            rem = jnp.int32(cfg.ndivdamp - (cfg.nkits - nkits_flag))
+        else:
+            rem = jnp.int32(cfg.ndivdamp - cfg.nkits) - (state.nstep - jnp.int32(n_start_step))
+        zdd = jnp.where(rem > 0, 1.0 / (1.0 + rem.astype(jnp.float64) * 0.02), 1.0)
+        sdp_in = (sdp + C.delt2 * sdt_d) * zdd
+        sdt_in = z_ls
+    else:
+        sdp_in = sdp
+        sdt_in = sdt_d
+
     sdm, stm, szm, sqm, spm, sdp, stp, szp, sqp, *_ = dyn_spectrald_step2_core(
-        NESP, L, 1, nkits_flag, sdt_d, stt_d, szt_d, sqt_d,
-        sdm, stm, szm, sqm, spm, sdp, stp, szp, sqp, spp,
+        NESP, L, 1, nkits_flag, sdt_in, stt_d, szt_d, sqt_d,
+        sdm, stm, szm, sqm, spm, sdp_in, stp, szp, sqp, spp,
         C.delt2, C.pnu,
     )
 

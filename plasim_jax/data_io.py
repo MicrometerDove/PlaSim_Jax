@@ -13,20 +13,24 @@ def resolve_data_dir(
     nlat: int,
     resolution: Optional[str] = None,
     data_dir: Optional[Path] = None,
+    planet: str = "earth",
 ) -> Path:
     """Locate the directory containing ``N{nlat:03d}_surf_*.sra`` files."""
     if data_dir is not None:
         return Path(data_dir)
     root = default_data_root()
-    candidates = []
-    if resolution:
-        candidates.append(root / resolution.upper())
     ntru = (2 * nlat - 1) // 3
+    res_tag = resolution.upper() if resolution else f"T{ntru}"
+    candidates = []
+    if planet.lower() == "mars":
+        candidates.append(root / f"{res_tag}_mars")
+        candidates.append(root / f"T{ntru}_mars")
+    candidates.append(root / res_tag)
     candidates.append(root / f"T{ntru}")
     for c in candidates:
         if c.is_dir():
             return c
-    return root / f"T{ntru}"
+    return candidates[0]
 
 
 def read_sra(path: Path, nhor: int, klot: int = 1) -> np.ndarray:

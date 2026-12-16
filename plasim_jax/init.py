@@ -180,7 +180,9 @@ def initpm(cfg: PlasimConfig):
 
     jlevs = np.arange(1, nlev + 1, dtype=np.float64)
     zsk = jlevs / float(nlev)
-    if cfg.neqsig == 1:
+    if cfg.neqsig == -1 and cfg.sigh is not None:
+        sigmah = np.asarray(cfg.sigh, dtype=np.float64)
+    elif cfg.neqsig == 1:
         sigmah = zsk.copy()
     else:
         sigmah = 0.75 * zsk + 1.75 * (zsk ** 3) - 1.5 * (zsk ** 4)
@@ -383,17 +385,23 @@ def _cal2step_360(cfg: PlasimConfig) -> int:
     )
 
 
-def _momint_np(kstep: int, cfg: PlasimConfig) -> Tuple[int, int, float]:
-    """Exact ``calmod::momint`` for simplified 360-day calendar (0-based indices into 14-month array)."""
-    idall = kstep // cfg.ntspd
-    doy_0 = idall % cfg.n_days_per_year
-    imon = doy_0 // cfg.n_days_per_month + 1   # 1..12
-    iday = doy_0 % cfg.n_days_per_month + 1    # 1..30
-    istp = kstep % cfg.ntspd
-    imin_tot = int((istp * cfg.solar_day) // (cfg.ntspd * 60))
-    ihou = imin_tot // 60
-    imin = imin_tot % 60
-    zday = float(iday) + ((ihou * 60.0 + imin) * 60.0) / cfg.solar_day
+def _momint_np(kstep: int, cfg: PlasimConfig, *, use_perpetual: bool = True) -> Tuple[int, int, float]:
+    """Exact ``calmod::momint`` for simplified calendar (0-based indices into 14-month array)."""
+    if use_perpetual and cfg.nperpetual > 0:
+        doy_0 = (cfg.nperpetual - 1) % cfg.n_days_per_year
+        imon = doy_0 // cfg.n_days_per_month + 1
+        iday = doy_0 % cfg.n_days_per_month + 1
+        zday = float(iday)
+    else:
+        idall = kstep // cfg.ntspd
+        doy_0 = idall % cfg.n_days_per_year
+        imon = doy_0 // cfg.n_days_per_month + 1   # 1..12
+        iday = doy_0 % cfg.n_days_per_month + 1    # 1..dpm
+        istp = kstep % cfg.ntspd
+        imin_tot = int((istp * cfg.solar_day) / (cfg.ntspd * 60.0))
+        ihou = imin_tot // 60
+        imin = imin_tot % 60
+        zday = float(iday) + ((ihou * 60.0 + imin) * 60.0) / cfg.solar_day
     zmeda = 0.5 * (cfg.n_days_per_month + 1.0)
     kmonb = (imon + 1) if (zday > zmeda) else (imon - 1)
     pweight = abs(zday - zmeda) / (2.0 * zmeda - 1.0)
@@ -573,6 +581,7 @@ def init_plasim(
     resolution: str = "T21",
     nlev: int = 10,
     *,
+    planet: str = "earth",
     config: Optional[PlasimConfig] = None,
     data_dir: Optional[Path] = None,
     warmup: bool = True,
@@ -581,20 +590,21 @@ def init_plasim(
     """Standalone pure-Python PlaSim initialization (``prolog`` + cold-start warmup).
 
     Builds all GPU-resident ``PlasimConsts`` and initial ``PlasimState`` directly
-    from PlaSim ``.sra`` surface files (bundled for T21, T31, T42) or analytically
-    in aquaplanet mode (``naqua=1``, works at any resolution without data files).
+    from PlaSim ``.sra`` surface files (bundled for Earth T21/T31/T42 and Mars
+    T21/T31/T42) or analytically in aquaplanet/exoplanet mode (``naqua=1``).
 
     Args:
       resolution: Standard truncation preset (``"T21"``, ``"T31"``, ``"T42"``,
         ``"T63"``, ``"T85"``); ignored if ``config`` is passed explicitly.
       nlev: Number of vertical sigma levels (e.g. ``5``, ``10``, ``20``).
+      planet: Planet preset (``"earth"``, ``"mars"``, ``"exo"``, ``"tidally_locked"``).
       config: Optional explicit :class:`PlasimConfig` instance.
       data_dir: Optional path containing ``N{nlat:03d}_surf_*.sra`` files.
       warmup: If ``True`` (default), runs PlaSim's ``nkits`` small-timestep
         startup sequence (halving/doubling ``delt`` without advancing ``nstep``)
         so the returned state is smoothly balanced for immediate ``plasim_run``.
       **overrides: Any :class:`PlasimConfig` keyword overrides (e.g. ``co2=560.0``,
-        ``naqua=1``, ``kick=0``, ``nfixorb=1``).
+        ``ndcycle=1``, ``nperpetual=80``, ``naqua=1``, ``kick=0``, ``nfixorb=1``).
 
     Returns:
       ``(consts, state)`` ready for :func:`plasim_step` / :func:`plasim_run`.
@@ -602,7 +612,9 @@ def init_plasim(
     if config is not None:
         cfg = config.resolved()
     else:
-        cfg = PlasimConfig.from_resolution(resolution=resolution, nlev=nlev, **overrides)
+        cfg = PlasimConfig.from_resolution(
+            resolution=resolution, nlev=nlev, planet=planet, **overrides
+        )
 
     nlat, nlon, nhor = cfg.nlat, cfg.nlon, cfg.nhor
     nlev, nlep, ntru, nesp, nlsoil = cfg.nlev, cfg.nlep, cfg.ntru, cfg.nesp, cfg.nlsoil
@@ -650,15 +662,17 @@ def init_plasim(
 
     # 5. Surface / land / sea / ice / ocean initialization (surfini -> landini -> seaini)
     n_start_step = _cal2step_360(cfg)
-    jm1, jm2, zgw2 = _momint_np(n_start_step + 1, cfg)
-    zgw1 = 1.0 - zgw2
+    jm1_l, jm2_l, zgw2_l = _momint_np(n_start_step + 1, cfg, use_perpetual=True)
+    zgw1_l = 1.0 - zgw2_l
+    jm1_s, jm2_s, zgw2_s = _momint_np(n_start_step + 1, cfg, use_perpetual=False)
+    zgw1_s = 1.0 - zgw2_s
 
     ww = PLASIM_TWOPI / cfg.sidereal_day
     cv = cfg.plarad * ww
     rdbrv = cfg.gascon / PLASIM_RV
     psurf_init = cfg.psurf_sea_level  # Pre-topography psurf used inside landini & seaini
 
-    ddir = resolve_data_dir(nlat, resolution=cfg.resolution_name, data_dir=data_dir)
+    ddir = resolve_data_dir(nlat, resolution=cfg.resolution_name, data_dir=data_dir, planet=cfg.planet)
     if cfg.naqua != 0:
         dls = np.zeros(nhor, dtype=np.float64)
         doro = np.zeros(nhor, dtype=np.float64)
@@ -725,7 +739,7 @@ def init_plasim(
     land_driver = np.zeros(nhor, dtype=np.float64)
 
     # Land surface humidity, albedo, roughness, snow, glaciers (landini:280-328)
-    dalbclim = zgw1 * dalbcl[jm1, :] + zgw2 * dalbcl[jm2, :]
+    dalbclim = zgw1_l * dalbcl[jm1_l, :] + zgw2_l * dalbcl[jm2_l, :]
     land_dts_safe = np.where(land_mask, land_dts, cfg.tmelt)
     dqs_l = rdbrv * cfg.ra1 * np.exp(cfg.ra2 * (land_dts_safe - cfg.tmelt) / (land_dts_safe - cfg.ra4)) / psurf_init
     dqs_l = dqs_l / (1.0 - (1.0 / rdbrv - 1.0) * dqs_l)
@@ -765,80 +779,103 @@ def init_plasim(
     dtd4 = np.where(land_mask, land_dsoilt[3], 0.0) if nlsoil > 4 else np.zeros(nhor)
     dtd5 = np.where(land_mask, land_dsoilt[nlsoil - 1], 0.0)
 
-    # Ocean & Sea-Ice initialization (seaini -> iceini -> oceanini)
+    # Ocean & Sea-Ice initialization (seaini -> iceini -> oceanini; skipped on dry planets)
     sea_mask = dls < 0.5
+    has_ocean = bool(np.any(sea_mask)) if cfg.has_ocean is None else bool(cfg.has_ocean)
+    if not np.any(sea_mask):
+        has_ocean = False
+    cfg = replace(cfg, has_ocean=has_ocean)
+
     ice_xls = dls.copy()
     oce_yls = dls.copy()
     ice_xgw = misc_zgw.copy()
 
-    # Read climatological SST (0169) and sea ice cover (0210)
-    lat_2d = np.repeat(np.arcsin(sid), nlon)
-    analytic_sst = np.maximum(cfg.tfreeze, 271.25 + 29.0 * (np.cos(lat_2d) ** 2))
-    yclsst, has_sst = (
-        read_surface_field(ddir, nlat, 169, nhor, klot=14)
-        if ddir.is_dir() else (np.tile(analytic_sst[None, :], (14, 1)), False)
-    )
-    if not has_sst:
-        yclsst = np.tile(analytic_sst[None, :], (14, 1))
-    yclsst = np.maximum(yclsst, cfg.tfreeze)
-    oce_ysst = zgw1 * yclsst[jm1, :] + zgw2 * yclsst[jm2, :]
-    oce_ymld = np.full(nhor, cfg.ocean_mld, dtype=np.float64)
+    if has_ocean:
+        # Read climatological SST (0169) and sea ice cover (0210)
+        lat_2d = np.repeat(np.arcsin(sid), nlon)
+        analytic_sst = np.maximum(cfg.tfreeze, 271.25 + 29.0 * (np.cos(lat_2d) ** 2))
+        yclsst, has_sst = (
+            read_surface_field(ddir, nlat, 169, nhor, klot=14)
+            if (cfg.naqua == 0 and ddir.is_dir()) else (np.tile(analytic_sst[None, :], (14, 1)), False)
+        )
+        if not has_sst:
+            yclsst = np.tile(analytic_sst[None, :], (14, 1))
+        yclsst = np.maximum(yclsst, cfg.tfreeze)
+        oce_ysst = zgw1_s * yclsst[jm1_s, :] + zgw2_s * yclsst[jm2_s, :]
+        oce_ymld = np.full(nhor, cfg.ocean_mld, dtype=np.float64)
 
-    xclicec, has_icec = (
-        read_surface_field(ddir, nlat, 210, nhor, klot=14)
-        if (cfg.naqua == 0 and ddir.is_dir()) else (np.zeros((14, nhor)), False)
-    )
-    if has_icec:
-        if float(np.max(xclicec)) > 5.0:
-            xclicec = xclicec * 0.01
-    elif cfg.naqua == 0:
-        xclicec = np.where(yclsst <= cfg.tfreeze, 1.0, 0.0)
+        xclicec, has_icec = (
+            read_surface_field(ddir, nlat, 210, nhor, klot=14)
+            if (cfg.naqua == 0 and ddir.is_dir()) else (np.zeros((14, nhor)), False)
+        )
+        if has_icec:
+            if float(np.max(xclicec)) > 5.0:
+                xclicec = xclicec * 0.01
+        elif cfg.naqua == 0:
+            xclicec = np.where(yclsst <= cfg.tfreeze, 1.0, 0.0)
 
-    xcliced, has_iced = (
-        read_surface_field(ddir, nlat, 211, nhor, klot=14)
-        if (cfg.naqua == 0 and ddir.is_dir()) else (np.full((14, nhor), -999.0), False)
-    )
-    if not has_iced:
-        xcliced = _make_ice_thickness(xclicec, nlat, nlon) if cfg.naqua == 0 else np.zeros((14, nhor))
+        xcliced, has_iced = (
+            read_surface_field(ddir, nlat, 211, nhor, klot=14)
+            if (cfg.naqua == 0 and ddir.is_dir()) else (np.full((14, nhor), -999.0), False)
+        )
+        if not has_iced:
+            xcliced = _make_ice_thickness(xclicec, nlat, nlon) if cfg.naqua == 0 else np.zeros((14, nhor))
 
-    xclicec = np.where(ice_xls[None, :] >= 1.0, 0.0, xclicec)
-    xcliced = np.where(ice_xls[None, :] >= 1.0, 0.0, xcliced)
+        xclicec = np.where(ice_xls[None, :] >= 1.0, 0.0, xclicec)
+        xcliced = np.where(ice_xls[None, :] >= 1.0, 0.0, xcliced)
 
-    xclicec2 = np.maximum(zgw1 * xclicec[jm1, :] + zgw2 * xclicec[jm2, :], 0.0)
-    xcliced2 = np.maximum(zgw1 * xcliced[jm1, :] + zgw2 * xcliced[jm2, :], 0.0)
-    xclicec2 = np.where(xcliced2 <= 0.0, 0.0, xclicec2)
+        xclicec2 = np.maximum(zgw1_s * xclicec[jm1_s, :] + zgw2_s * xclicec[jm2_s, :], 0.0)
+        xcliced2 = np.maximum(zgw1_s * xcliced[jm1_s, :] + zgw2_s * xcliced[jm2_s, :], 0.0)
+        xclicec2 = np.where(xcliced2 <= 0.0, 0.0, xclicec2)
 
-    ice_xiced = xcliced2.copy()
-    ice_xicec = np.where(xclicec2 >= cfg.thicec, 1.0, 0.0)
-    ice_xsst = oce_ysst.copy()
-    ice_xts = ice_xsst.copy()
-    ice_xmld = oce_ymld.copy()
-    ice_xsnow = np.zeros(nhor, dtype=np.float64)
-    ice_xicecc = np.zeros(nhor, dtype=np.float64)
-    ice_xoheat = np.zeros(nhor, dtype=np.float64)
+        ice_xiced = xcliced2.copy()
+        ice_xicec = np.where(xclicec2 >= cfg.thicec, 1.0, 0.0)
+        ice_xsst = oce_ysst.copy()
+        ice_xts = ice_xsst.copy()
+        ice_xmld = oce_ymld.copy()
+        ice_xsnow = np.zeros(nhor, dtype=np.float64)
+        ice_xicecc = np.zeros(nhor, dtype=np.float64)
+        ice_xoheat = np.zeros(nhor, dtype=np.float64)
 
-    # seaini over sea points
-    sea_dsst = np.where(sea_mask, ice_xsst, 0.0)
-    sea_dts = np.where(sea_mask, ice_xts, 0.0)
-    dmld = np.where(sea_mask, ice_xmld, 0.0)
-    dicec = np.where(sea_mask, ice_xicec, 0.0)
-    diced = np.where(sea_mask, ice_xiced, 0.0)
-    dsnow = np.where(sea_mask, ice_xsnow, dsnow)
-    dt_surf = np.where(sea_mask, sea_dts, dt_surf)
+        # seaini over sea points
+        sea_dsst = np.where(sea_mask, ice_xsst, 0.0)
+        sea_dts = np.where(sea_mask, ice_xts, 0.0)
+        dmld = np.where(sea_mask, ice_xmld, 0.0)
+        dicec = np.where(sea_mask, ice_xicec, 0.0)
+        diced = np.where(sea_mask, ice_xiced, 0.0)
+        dsnow = np.where(sea_mask, ice_xsnow, dsnow)
+        dt_surf = np.where(sea_mask, sea_dts, dt_surf)
 
-    dt_s_safe = np.where(sea_mask, dt_surf, cfg.tmelt)
-    dqs_s = rdbrv * cfg.ra1 * np.exp(cfg.ra2 * (dt_s_safe - cfg.tmelt) / (dt_s_safe - cfg.ra4)) / psurf_init
-    dqs_s = dqs_s / (1.0 - (1.0 / rdbrv - 1.0) * dqs_s)
-    sea_dqs = np.where(sea_mask, dqs_s, 0.0)
-    dq_surf = np.where(sea_mask, sea_dqs, dq_surf)
+        dt_s_safe = np.where(sea_mask, dt_surf, cfg.tmelt)
+        dqs_s = rdbrv * cfg.ra1 * np.exp(cfg.ra2 * (dt_s_safe - cfg.tmelt) / (dt_s_safe - cfg.ra4)) / psurf_init
+        dqs_s = dqs_s / (1.0 - (1.0 / rdbrv - 1.0) * dqs_s)
+        sea_dqs = np.where(sea_mask, dqs_s, 0.0)
+        dq_surf = np.where(sea_mask, sea_dqs, dq_surf)
 
-    drhs_s = cfg.drhssea * (1.0 - dicec) + cfg.drhsice * dicec
-    dalb_s = cfg.albsea * (1.0 - dicec) + dicec * np.minimum(cfg.albice, 0.5 + 0.025 * (273.0 - sea_dts))
-    dz0_s = cfg.dz0sea * (1.0 - dicec) + cfg.dz0ice * dicec
+        drhs_s = cfg.drhssea * (1.0 - dicec) + cfg.drhsice * dicec
+        dalb_s = cfg.albsea * (1.0 - dicec) + dicec * np.minimum(cfg.albice, 0.5 + 0.025 * (273.0 - sea_dts))
+        dz0_s = cfg.dz0sea * (1.0 - dicec) + cfg.dz0ice * dicec
 
-    drhs = np.where(sea_mask, drhs_s, drhs)
-    dalb = np.where(sea_mask, dalb_s, dalb)
-    dz0 = np.where(sea_mask, dz0_s, dz0)
+        drhs = np.where(sea_mask, drhs_s, drhs)
+        dalb = np.where(sea_mask, dalb_s, dalb)
+        dz0 = np.where(sea_mask, dz0_s, dz0)
+    else:
+        oce_ysst = np.zeros(nhor, dtype=np.float64)
+        oce_ymld = np.zeros(nhor, dtype=np.float64)
+        ice_xiced = np.zeros(nhor, dtype=np.float64)
+        ice_xicec = np.zeros(nhor, dtype=np.float64)
+        ice_xsst = np.zeros(nhor, dtype=np.float64)
+        ice_xts = np.zeros(nhor, dtype=np.float64)
+        ice_xmld = np.zeros(nhor, dtype=np.float64)
+        ice_xsnow = np.zeros(nhor, dtype=np.float64)
+        ice_xicecc = np.zeros(nhor, dtype=np.float64)
+        ice_xoheat = np.zeros(nhor, dtype=np.float64)
+        sea_dsst = np.zeros(nhor, dtype=np.float64)
+        sea_dts = np.zeros(nhor, dtype=np.float64)
+        sea_dqs = np.zeros(nhor, dtype=np.float64)
+        dmld = np.zeros(nhor, dtype=np.float64)
+        dicec = np.zeros(nhor, dtype=np.float64)
+        diced = np.zeros(nhor, dtype=np.float64)
 
     # 6. Final prolog adjustment: mean surface pressure reduced by mean topography (plasim.f90:423-425)
     zmeanoro = float(sop[0]) * cv * cv / math.sqrt(2.0)

@@ -28,6 +28,11 @@ PLASIM_ACPV = 1870.0
 class PlasimConfig:
     """Static model configuration and switches (hashable PyTree aux_data)."""
 
+    # Planet identity & presets ("earth", "mars", "exo", "tidally_locked")
+    planet: str = "earth"
+    is_mars: int = 0
+    has_ocean: Optional[bool] = None
+
     # Grid & spectral geometry
     nlat: int = 32
     nlev: int = 10
@@ -40,6 +45,7 @@ class PlasimConfig:
     n_days_per_year: int = 360
     n_start_year: int = 1
     n_start_month: int = 1
+    nperpetual: int = 0
 
     # Planet / Earth defaults (p_earth.f90 & plasimmod.f90)
     solar_day: float = 86400.0
@@ -78,8 +84,11 @@ class PlasimConfig:
     # Atmospheric composition & radiation
     gsol0: float = 1365.0
     co2: float = 360.0
+    no3: int = 1
     ndcycle: int = 0
     ncstsol: int = 0
+    tidal_lock: bool = False
+    substellar_lon: float = 180.0
     solclat: float = 1.0
     solcdec: float = 1.0
     dawn: float = 0.0
@@ -104,8 +113,10 @@ class PlasimConfig:
 
     # Vertical coordinate & diffusion switches
     neqsig: int = 0
+    sigh: Optional[Tuple[float, ...]] = None
     nhordif: int = 1
     ndheat: int = 1
+    ndivdamp: int = 0
     dampsp: float = 0.0
     nhdiff: Optional[int] = None
     ndel: Optional[int] = None
@@ -226,11 +237,47 @@ class PlasimConfig:
         return f"T{self.ntru}"
 
     @classmethod
-    def from_resolution(cls, resolution: str = "T21", nlev: int = 10, **overrides) -> "PlasimConfig":
-        """Construct a fully resolved PlasimConfig with PlaSim's per-resolution tuning."""
+    def from_resolution(
+        cls,
+        resolution: str = "T21",
+        nlev: int = 10,
+        *,
+        planet: str = "earth",
+        **overrides,
+    ) -> "PlasimConfig":
+        """Construct a fully resolved PlasimConfig with per-resolution and planet presets.
+
+        Supported ``planet`` presets:
+          - ``"earth"``: Standard Earth (``p_earth.f90``).
+          - ``"mars"``: Dry Mars with CO2-like constants, no ozone, 660-sol year,
+            and 100-step initial divergence damping (``p_mars.f90``).
+          - ``"exo"`` / ``"exoplanet"``: Configurable exoplanet aquaplanet (``p_exo.f90``).
+          - ``"tidally_locked"``: Synchronous-rotation exoplanet with permanent dayside
+            centered at ``substellar_lon`` (default 180 deg) and diurnal-cycle SW enabled.
+        """
+        pname = planet.lower()
+        if pname == "mars":
+            return cls.mars(resolution=resolution, nlev=nlev, **overrides)
+        if pname in ("exo", "exoplanet"):
+            return cls.exoplanet(resolution=resolution, nlev=nlev, **overrides)
+        if pname in ("tidally_locked", "tidal_lock", "synchronous"):
+            return cls.exoplanet(resolution=resolution, nlev=nlev, tidally_locked=True, **overrides)
+        if pname != "earth":
+            raise ValueError(
+                f"Unknown planet preset {planet!r}. Choose from 'earth', 'mars', 'exo', 'tidally_locked'."
+            )
+        return cls._build_with_resolution(resolution, nlev, planet="earth", **overrides)
+
+    @classmethod
+    def _build_with_resolution(
+        cls,
+        resolution: str,
+        nlev: int,
+        **kwargs,
+    ) -> "PlasimConfig":
         key = resolution.upper()
-        if "nlat" in overrides:
-            nlat = int(overrides.pop("nlat"))
+        if "nlat" in kwargs:
+            nlat = int(kwargs.pop("nlat"))
         elif key in RESOLUTION_NLAT:
             nlat = RESOLUTION_NLAT[key]
         else:
@@ -242,8 +289,102 @@ class PlasimConfig:
         if nlev < 2:
             raise ValueError(f"nlev must be >= 2 (got {nlev})")
 
-        raw = cls(nlat=nlat, nlev=int(nlev), **overrides)
+        raw = cls(nlat=nlat, nlev=int(nlev), **kwargs)
         return raw.resolved()
+
+    @classmethod
+    def earth(cls, resolution: str = "T21", nlev: int = 10, **overrides) -> "PlasimConfig":
+        """Standard Earth preset (upstream ``p_earth.f90``)."""
+        return cls._build_with_resolution(resolution, nlev, planet="earth", **overrides)
+
+    @classmethod
+    def mars(cls, resolution: str = "T21", nlev: int = 10, **overrides) -> "PlasimConfig":
+        """Mars preset matching upstream ``p_mars.f90`` and ``landmod.f90``."""
+        defaults = dict(
+            planet="mars",
+            is_mars=1,
+            has_ocean=False,
+            naqua=0,
+            nfixorb=1,
+            eccen=0.09341233,
+            mvelp=336.04084,
+            obliq=25.19,
+            rotspd=1.0,
+            sidereal_day=88642.663,
+            solar_day=88775.24409,
+            akap=0.2273,
+            alr=0.0025,
+            gascon=188.9,
+            psurf_sea_level=636.0,
+            ra1=610.66,
+            ra2=21.875,
+            ra4=7.65,
+            tgr=210.0,
+            n_days_per_month=55,
+            n_days_per_year=660,
+            ndivdamp=100,
+            pnu=0.15,
+            oroscale=1.0,
+            ga=3.728,
+            plarad=3396200.0,
+            gsol0=595.0,
+            no3=0,
+            wsmax=0.0,
+        )
+        defaults.update(overrides)
+        return cls._build_with_resolution(resolution, nlev, **defaults)
+
+    @classmethod
+    def exoplanet(
+        cls,
+        resolution: str = "T21",
+        nlev: int = 10,
+        *,
+        tidally_locked: bool = False,
+        substellar_lon: float = 180.0,
+        rotation_period_days: Optional[float] = None,
+        **overrides,
+    ) -> "PlasimConfig":
+        """Configurable exoplanet preset (upstream ``p_exo.f90`` + tidal-locking option).
+
+        For slow rotators (e.g. ``rotation_period_days=10.0``), sets both
+        ``sidereal_day`` and ``solar_day`` to ``rotation_period_days * 86400``
+        so PlaSim's dimensionless dynamical timestep ``delt = 2*pi/ntspd`` stays
+        strictly consistent with the physical timestep ``deltsec`` (CFL-stable).
+        """
+        defaults = dict(
+            planet="tidally_locked" if tidally_locked else "exo",
+            nfixorb=1,
+            naqua=1,
+            has_ocean=True,
+            tidal_lock=bool(tidally_locked),
+            substellar_lon=float(substellar_lon),
+        )
+        if tidally_locked:
+            defaults.update(
+                ndcycle=1,
+                eccen=0.0,
+                obliq=0.0,
+                mvelp=0.0,
+            )
+        if rotation_period_days is not None:
+            rot_sec = float(rotation_period_days) * 86400.0
+            dpm = max(1, int(round(30.0 / float(rotation_period_days))))
+            defaults.update(
+                sidereal_day=rot_sec,
+                solar_day=rot_sec,
+                n_days_per_month=dpm,
+                n_days_per_year=12 * dpm,
+            )
+        elif "sidereal_day" in overrides and "solar_day" not in overrides:
+            rot_sec = float(overrides["sidereal_day"])
+            rot_days = rot_sec / 86400.0
+            dpm = max(1, int(round(30.0 / rot_days)))
+            defaults.setdefault("solar_day", rot_sec)
+            defaults.setdefault("n_days_per_month", dpm)
+            defaults.setdefault("n_days_per_year", 12 * dpm)
+        defaults.update(overrides)
+        return cls._build_with_resolution(resolution, nlev, **defaults)
 
     def resolved(self) -> "PlasimConfig":
         """Fill all resolution-dependent defaults matching upstream PlaSim Fortran."""
@@ -255,11 +396,33 @@ class PlasimConfig:
             if n_days_per_year == 365:
                 n_days_per_year = 360
             solar_day = solar_day / self.rotspd
-            n_days_per_year = int(round(n_days_per_year * self.rotspd))
-            n_days_per_month = n_days_per_year // 12
+            n_days_per_month = max(1, int(round((n_days_per_year * self.rotspd) / 12.0)))
+            n_days_per_year = 12 * n_days_per_month
             sidereal_day = (n_days_per_year * solar_day) / (n_days_per_year + 1.0)
 
-        # Timestep (plasim.f90:1036-1052)
+        # Custom half-level sigma interfaces (plasim.f90:1176)
+        neqsig = self.neqsig
+        sigh = self.sigh
+        if sigh is not None:
+            sigh = tuple(float(x) for x in sigh)
+            if len(sigh) != self.nlev:
+                raise ValueError(f"sigh must have length nlev={self.nlev} (got {len(sigh)})")
+            if sigh[0] <= 0.0 or any(b <= a for a, b in zip(sigh, sigh[1:])) or abs(sigh[-1] - 1.0) > 1e-6:
+                raise ValueError(f"sigh must be strictly increasing in (0, 1] ending at 1.0 (got {sigh})")
+            neqsig = -1
+        elif neqsig == -1:
+            raise ValueError("neqsig=-1 requires explicit sigh=(...) of length nlev")
+
+        # Tidally locked planets require longitudinal (non-zonal-mean) SW insolation
+        ndcycle = 1 if self.tidal_lock else int(self.ndcycle)
+
+        # Mars dry land default (landmod.f90:142)
+        wsmax = 0.0 if (self.is_mars == 1 and self.wsmax == 0.5) else self.wsmax
+
+        # Timestep (plasim.f90:1036-1052); small-radius Mars (plarad=3396 km)
+        # uses a CFL-safe 2/3 default timestep (ntspd=50, dt~1776s at T21) so
+        # full-year runs remain stable through the southern-winter polar jet
+        # (pass mpstep=45 explicitly to reproduce raw Fortran default namelist).
         mpstep = self.mpstep
         ntspd = self.ntspd
         if mpstep <= 0 and ntspd <= 0:
@@ -269,10 +432,12 @@ class PlasimConfig:
                 mpstep = 36
             else:
                 mpstep = (30 * 64) // self.nlat
+            if self.is_mars == 1:
+                mpstep = max(10, (mpstep * 2) // 3)
         if mpstep > 0:
             ntspd = int(round(solar_day)) // (mpstep * 60)
             ntspd = ntspd + (ntspd % 2)
-        mpstep = int(round(solar_day / (ntspd * 60)))
+        mpstep = int(solar_day / (ntspd * 60))
 
         # Hyperdiffusion defaults (plasim.f90:990-997, plasimmod.f90:180,262,443-446)
         if self.ntru == 42:
@@ -291,7 +456,7 @@ class PlasimConfig:
 
         # Radiation resolution tuning (radmod.f90:179-243)
         def_th2oc, def_tswr1, def_tswr2, def_tswr3 = 0.024, 0.077, 0.065, 0.0055
-        if self.ndheat > 0 and self.ndcycle == 0 and self.neqsig == 0:
+        if self.ndheat > 0 and ndcycle == 0 and neqsig != 1:
             if self.ntru in (21, 1) and self.nlev == 5:
                 def_tswr1, def_tswr2, def_tswr3, def_th2oc = 0.02, 0.065, 0.004, 0.024
             elif self.ntru in (21, 1) and self.nlev == 10:
@@ -323,6 +488,10 @@ class PlasimConfig:
             sidereal_day=sidereal_day,
             n_days_per_year=n_days_per_year,
             n_days_per_month=n_days_per_month,
+            neqsig=neqsig,
+            sigh=sigh,
+            ndcycle=ndcycle,
+            wsmax=wsmax,
             nhdiff=nhdiff,
             ndel=ndel,
             tdissd_days=tdissd_days,
