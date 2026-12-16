@@ -8,13 +8,20 @@ from .diagnostics import (
     zonal_mean,
 )
 from .init import init_plasim
+from .kernels.tpcore import TpcoreGeom
+from .lsg_coupler import LSGCouplerConsts
+from .lsg_ocean import LSGConsts, LSGState
 from .netcdf_io import read_netcdf, save_climatology_netcdf, write_netcdf
 from .restart import load_restart, save_restart
 from .state import (
     LegendrePack,
+    OceanFullConsts,
     PlasimConsts,
     PlasimScalars,
     PlasimState,
+    TracerState,
+    VegConsts,
+    VegState,
     load_consts,
     load_state_from_snapshot,
 )
@@ -33,6 +40,14 @@ __all__ = [
     "PlasimScalars",
     "PlasimConsts",
     "PlasimState",
+    "OceanFullConsts",
+    "VegConsts",
+    "VegState",
+    "TracerState",
+    "TpcoreGeom",
+    "LSGConsts",
+    "LSGState",
+    "LSGCouplerConsts",
     "ClimatologyResult",
     "init_plasim",
     "plasim_step",

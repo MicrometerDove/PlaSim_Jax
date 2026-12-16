@@ -26,9 +26,13 @@ from .config import (
 from .data_io import resolve_data_dir, read_surface_field
 from .orbit import orb_params
 from .state import (
+    OceanFullConsts,
     PlasimConsts,
     PlasimScalars,
     PlasimState,
+    TracerState,
+    VegConsts,
+    VegState,
     build_legendre_pack,
     make_scalars,
 )
@@ -570,6 +574,12 @@ def build_scalars_from_config(cfg: PlasimConfig, psurf: float) -> PlasimScalars:
         cps=cfg.cps, cpi=cfg.cpi, ckapi=cfg.ckapi, ckapsn=cfg.ckapsn,
         clfi=cfg.clfi, clfsn=cfg.clfsn, xdt=deltsec, dtmix=deltsec,
         xmind=cfg.xmind, xmaxd=cfg.xmaxd, thicec=cfg.thicec, cicemin=cfg.cicemin,
+        co2=cfg.co2, rlue=cfg.rlue, co2conv=cfg.co2conv,
+        tau_veg_sec=cfg.tau_veg * cfg.n_days_per_year * cfg.solar_day,
+        tau_soil_sec=cfg.tau_soil * cfg.n_days_per_year * cfg.solar_day,
+        rnbiocats=cfg.rnbiocats, ncveg=float(cfg.ncveg),
+        taunc_ocean_sec=cfg.taunc_ocean * cfg.solar_day,
+        taunc_ice_sec=cfg.taunc_ice * cfg.solar_day,
     )
 
 
@@ -584,6 +594,10 @@ def init_plasim(
     planet: str = "earth",
     config: Optional[PlasimConfig] = None,
     data_dir: Optional[Path] = None,
+    lsg_data_dir: Optional[Path] = None,
+    yfsst: Optional[np.ndarray] = None,
+    xflxice: Optional[np.ndarray] = None,
+    initial_tracers: Optional[np.ndarray] = None,
     warmup: bool = True,
     **overrides,
 ) -> Tuple[PlasimConsts, PlasimState]:
@@ -681,13 +695,19 @@ def init_plasim(
         dforest = np.full(nhor, cfg.rinifor, dtype=np.float64)
         dwmax = np.full(nhor, cfg.wsmax, dtype=np.float64)
         dz0clim = np.full(nhor, cfg.dz0land, dtype=np.float64)
+        dz0climo = np.zeros(nhor, dtype=np.float64)
         dalbcl = np.full((14, nhor), cfg.albland, dtype=np.float64)
         darea = np.repeat(gwd, nlon)
         duroff = np.zeros(nhor, dtype=np.float64)
         dvroff = np.zeros(nhor, dtype=np.float64)
     else:
         doro_raw, has_oro = read_surface_field(ddir, nlat, 129, nhor, klot=1)
-        dls_raw, has_ls = read_surface_field(ddir, nlat, 172, nhor, klot=1, default=np.ones(nhor))
+        # Coupled LSG uses its own LSG-consistent T21 land-sea mask (lsg/dat/N032_surf_0172.sra)
+        lsg_mask_dir = Path(lsg_data_dir) if lsg_data_dir is not None else (Path(__file__).resolve().parent / "data" / "lsg")
+        if cfg.nlsg > 0 and data_dir is None and (lsg_mask_dir / f"N{nlat:03d}_surf_0172.sra").is_file():
+            dls_raw, has_ls = read_surface_field(lsg_mask_dir, nlat, 172, nhor, klot=1, default=np.ones(nhor))
+        else:
+            dls_raw, has_ls = read_surface_field(ddir, nlat, 172, nhor, klot=1, default=np.ones(nhor))
         if not has_oro and not has_ls:
             raise FileNotFoundError(
                 f"No PlaSim .sra boundary files found for N{nlat:03d} ({cfg.resolution_name}) in {ddir}. "
@@ -703,6 +723,7 @@ def init_plasim(
         dls = np.where(dls_raw > 0.5, 1.0, 0.0)
 
         dz0clim, _ = read_surface_field(ddir, nlat, 173, nhor, klot=1, default=np.full(nhor, cfg.dz0land))
+        dz0climo, _ = read_surface_field(ddir, nlat, 1730, nhor, klot=1, default=np.zeros(nhor))
         dglac, _ = read_surface_field(ddir, nlat, 232, nhor, klot=1, default=np.zeros(nhor))
         dforest, _ = read_surface_field(ddir, nlat, 212, nhor, klot=1, default=np.full(nhor, cfg.rinifor))
         dwmax, _ = read_surface_field(ddir, nlat, 229, nhor, klot=1, default=np.full(nhor, cfg.wsmax))
@@ -794,15 +815,27 @@ def init_plasim(
         # Read climatological SST (0169) and sea ice cover (0210)
         lat_2d = np.repeat(np.arcsin(sid), nlon)
         analytic_sst = np.maximum(cfg.tfreeze, 271.25 + 29.0 * (np.cos(lat_2d) ** 2))
-        yclsst, has_sst = (
+        xclsst_raw, has_sst = (
             read_surface_field(ddir, nlat, 169, nhor, klot=14)
             if (cfg.naqua == 0 and ddir.is_dir()) else (np.tile(analytic_sst[None, :], (14, 1)), False)
         )
         if not has_sst:
-            yclsst = np.tile(analytic_sst[None, :], (14, 1))
-        yclsst = np.maximum(yclsst, cfg.tfreeze)
-        oce_ysst = zgw1_s * yclsst[jm1_s, :] + zgw2_s * yclsst[jm2_s, :]
-        oce_ymld = np.full(nhor, cfg.ocean_mld, dtype=np.float64)
+            xclsst_raw = np.tile(analytic_sst[None, :], (14, 1))
+        yclsst = np.maximum(xclsst_raw, cfg.tfreeze)
+
+        # Support nperpetual_ocean / nperpetual_ice at initialization
+        if cfg.nperpetual_ocean > 0:
+            jm1_o, jm2_o, zgw2_o = _momint_np(n_start_step + 1, replace(cfg, nperpetual=cfg.nperpetual_ocean), use_perpetual=True)
+        else:
+            jm1_o, jm2_o, zgw2_o = jm1_s, jm2_s, zgw2_s
+        if cfg.nperpetual_ice > 0:
+            jm1_i, jm2_i, zgw2_i = _momint_np(n_start_step + 1, replace(cfg, nperpetual=cfg.nperpetual_ice), use_perpetual=True)
+        else:
+            jm1_i, jm2_i, zgw2_i = jm1_s, jm2_s, zgw2_s
+        zgw1_o, zgw1_i = 1.0 - zgw2_o, 1.0 - zgw2_i
+
+        oce_ysst = zgw1_o * yclsst[jm1_o, :] + zgw2_o * yclsst[jm2_o, :]
+        oce_ymld = np.full(nhor, cfg.dlayer[0], dtype=np.float64)
 
         xclicec, has_icec = (
             read_surface_field(ddir, nlat, 210, nhor, klot=14)
@@ -824,8 +857,8 @@ def init_plasim(
         xclicec = np.where(ice_xls[None, :] >= 1.0, 0.0, xclicec)
         xcliced = np.where(ice_xls[None, :] >= 1.0, 0.0, xcliced)
 
-        xclicec2 = np.maximum(zgw1_s * xclicec[jm1_s, :] + zgw2_s * xclicec[jm2_s, :], 0.0)
-        xcliced2 = np.maximum(zgw1_s * xcliced[jm1_s, :] + zgw2_s * xcliced[jm2_s, :], 0.0)
+        xclicec2 = np.maximum(zgw1_i * xclicec[jm1_i, :] + zgw2_i * xclicec[jm2_i, :], 0.0)
+        xcliced2 = np.maximum(zgw1_i * xcliced[jm1_i, :] + zgw2_i * xcliced[jm2_i, :], 0.0)
         xclicec2 = np.where(xcliced2 <= 0.0, 0.0, xclicec2)
 
         ice_xiced = xcliced2.copy()
@@ -886,6 +919,158 @@ def init_plasim(
     def _j(a):
         return jnp.asarray(a, dtype=jnp.float64)
 
+    # 7. Extended Ocean / Sea-Ice forcing constants & deep slab state (when enabled)
+    use_ocean_full = has_ocean and (
+        cfg.nocean == 0 or cfg.nice == 0 or cfg.nsnow == 0 or cfg.ntskin == 0
+        or cfg.nfluko_ocean > 0 or cfg.nfluko_ice > 0
+        or cfg.nhdiff_ocean > 0 or cfg.nlev_oce > 1
+        or cfg.nperpetual_ocean > 0 or cfg.nperpetual_ice > 0
+        or cfg.nlsg > 0
+    )
+    ocean_full_consts = None
+    oce_deep_t = None
+    if use_ocean_full:
+        if xflxice is not None:
+            xflxice_arr = np.asarray(xflxice, dtype=np.float64)
+            if xflxice_arr.ndim == 1:
+                xflxice_arr = np.tile(xflxice_arr[None, :], (14, 1))
+        elif cfg.nfluko_ice == 1 and ddir.is_dir():
+            xflxice_arr, _ = read_surface_field(ddir, nlat, 709, nhor, klot=14, default=np.zeros((14, nhor)))
+        else:
+            xflxice_arr = np.zeros((14, nhor), dtype=np.float64)
+
+        if yfsst is not None:
+            yfsst_arr = np.asarray(yfsst, dtype=np.float64)
+            if yfsst_arr.ndim == 1:
+                yfsst_arr = np.tile(yfsst_arr[None, :], (14, 1))
+        elif cfg.nfluko_ocean == 1 and ddir.is_dir():
+            yfsst_arr, _ = read_surface_field(ddir, nlat, 903, nhor, klot=14, default=np.zeros((14, nhor)))
+        else:
+            yfsst_arr = np.zeros((14, nhor), dtype=np.float64)
+
+        # Multi-layer thicknesses & interface vertical diffusivities (oceanmod.f90:224-233)
+        dl_arr = np.asarray(cfg.dlayer, dtype=np.float64)
+        ymld_layers = np.broadcast_to(dl_arr[:, None], (cfg.nlev_oce, nhor)).copy()
+        hdiffk_arr = np.asarray(cfg.hdiffk, dtype=np.float64)
+        vd_l = np.asarray(cfg.vdiffkl, dtype=np.float64)
+        if cfg.nlev_oce > 1:
+            vdiffk_arr = (dl_arr[:-1] * vd_l[:-1] + dl_arr[1:] * vd_l[1:]) / (dl_arr[:-1] + dl_arr[1:])
+            oce_deep_t = _j(np.tile(oce_ysst[None, :], (cfg.nlev_oce, 1)))
+        else:
+            vdiffk_arr = np.zeros((1,), dtype=np.float64)
+
+        # hdiffo Gaussian metrics (oceanmod.f90:156-172)
+        dlam_oce = PLASIM_TWOPI / float(nlon)
+        lat_oce = np.arcsin(sid)
+        cphi_oce = np.cos(lat_oce)
+        dphi_oce = lat_oce[1:] - lat_oce[:-1]
+        cphih_oce = np.empty((nlat - 1,), dtype=np.float64)
+        dmue_oce = np.empty((nlat,), dtype=np.float64)
+        zzsi = 1.0
+        for j in range(nlat // 2):
+            zzsi -= gwd[j]
+            ch = math.cos(math.asin(max(-1.0, min(1.0, zzsi))))
+            cphih_oce[j] = ch
+            cphih_oce[nlat - 2 - j] = ch
+            dmue_oce[j] = -gwd[j]
+            dmue_oce[nlat - 1 - j] = -gwd[j]
+
+        ocean_full_consts = OceanFullConsts(
+            yclsst=_j(yclsst), xclsst=_j(xclsst_raw),
+            xclicec=_j(xclicec), xcliced=_j(xcliced),
+            xflxice=_j(xflxice_arr), yfsst=_j(yfsst_arr),
+            ymld_layers=_j(ymld_layers), hdiffk=_j(hdiffk_arr), vdiffk=_j(vdiffk_arr),
+            dlam=_j(dlam_oce), cphi=_j(cphi_oce), dphi=_j(dphi_oce),
+            cphih=_j(cphih_oce), dmue=_j(dmue_oce),
+        )
+
+    # 8. SIMBA Dynamic Vegetation initialization (simba.f90::vegini)
+    veg_consts = None
+    veg_state = None
+    if cfg.nveg > 0:
+        dforest = np.where(dls == 0.0, 0.0, dforest)  # simba.f90:165
+        veg_consts = VegConsts(
+            dz0climo=_j(dz0climo),
+            dagg=_j(np.full(nhor, cfg.rinidagg, dtype=np.float64)),
+            dsc=_j(np.full(nhor, cfg.rinidsc, dtype=np.float64)),
+            dmr=_j(np.full(nhor, cfg.rinidmr, dtype=np.float64)),
+            dgrow=_j(np.full(nhor, cfg.forgrow, dtype=np.float64)),
+        )
+        z_v = jnp.zeros((nhor,), dtype=jnp.float64)
+        veg_state = VegState(
+            dcveg=_j(np.full(nhor, cfg.riniveg, dtype=np.float64)),
+            dcsoil=_j(np.full(nhor, cfg.rinisoil, dtype=np.float64)),
+            dlai=z_v,
+            dvsoil=z_v,
+            dforest=_j(dforest),
+            dwmax=_j(dwmax),
+            agpp=z_v, anpp=z_v, agppl=z_v, agppw=z_v,
+            anogrow=z_v, aresh=z_v, alitter=z_v,
+        )
+
+    # 9. TPCORE FFSL Advection & Passive Tracers initialization (tracermod.f90)
+    tpcore_geom = None
+    tracer_state = None
+    if cfg.nsela > 0 or cfg.nqspec == 0:
+        if cfg.nsela > 0:
+            from .kernels.tpcore import init_tpcore_geometry
+            deltsec_full = cfg.solar_day / float(cfg.ntspd)
+            tpcore_geom = init_tpcore_geometry(
+                nlat, nlon, nlev, sid, dsigma, deltsec_full, cfg.plarad, umax=50.0,
+            )
+        if initial_tracers is not None:
+            tr_arr = np.asarray(initial_tracers, dtype=np.float64)
+            if tr_arr.shape != (cfg.ntrace, nlev, nlat, nlon):
+                raise ValueError(
+                    f"initial_tracers must have shape {(cfg.ntrace, nlev, nlat, nlon)} (got {tr_arr.shape})"
+                )
+        else:
+            tr_arr = np.ones((cfg.ntrace, nlev, nlat, nlon), dtype=np.float64)
+        tracer_state = TracerState(
+            dq_atm=jnp.zeros((nlev, nhor), dtype=jnp.float64),
+            dtrace=_j(tr_arr),
+        )
+
+    # 10. LSG 3D Dynamic Ocean & Coupler initialization (lsgmod.f90 + cpl.f90)
+    lsg_consts = None
+    lsg_cpl = None
+    lsg_state = None
+    if cfg.nlsg > 0:
+        from .lsg_coupler import init_lsg_coupler, load_lsg_bundle
+        from .lsg_ocean import init_lsg_ocean
+
+        lsg_bundle = load_lsg_bundle(lsg_data_dir)
+        kdcoup = max(1, cfg.naomod // cfg.ntspd)
+        dt_lsg = float(kdcoup) * 86400.0
+        lsg_consts, lsg_state = init_lsg_ocean(
+            depth_in=lsg_bundle["depth"],
+            fricin_in=None,
+            depp_in=None,
+            t_init=lsg_bundle["t"],
+            s_init=lsg_bundle["s"],
+            u_init=lsg_bundle["u"],
+            v_init=lsg_bundle["v"],
+            ub_init=lsg_bundle["ub"],
+            vb_init=lsg_bundle["vb"],
+            utotold_init=lsg_bundle["utotold"],
+            vtotold_init=lsg_bundle["vtotold"],
+            wold_init=lsg_bundle["wold"],
+            zeta_init=lsg_bundle["zeta"],
+            sice_init=lsg_bundle["sice"],
+            nhor_atm=nhor,
+            dt_sec=dt_lsg,
+            kiterm=cfg.lsg_kiterm,
+            naqua=cfg.naqua,
+        )
+        lsg_cpl = init_lsg_coupler(
+            sid, gwd, dls, lsg_consts, lsg_bundle,
+            naomod=cfg.naomod, ncoupling=cfg.nlsg, nroffc=cfg.lsg_nroffc,
+            nflsst=cfg.lsg_nflsst, nfltau=cfg.lsg_nfltau, nflice=cfg.lsg_nflice,
+            nflfresh=cfg.lsg_nflfresh, nfloheat=cfg.lsg_nfloheat,
+            cfacsst=cfg.lsg_cfacsst, cfacice=cfg.lsg_cfacice,
+            cfactau=cfg.lsg_cfactau, cfacfresh=cfg.lsg_cfacfresh,
+        )
+
     consts = PlasimConsts(
         cfg=cfg,
         sigma=_j(sigma), sigmah=_j(sigmah), dsigma=_j(dsigma), rdsig=_j(rdsig),
@@ -902,6 +1087,11 @@ def init_plasim(
         dsoilz=_j(dsoilz), darea=_j(darea), duroff=_j(duroff), dvroff=_j(dvroff),
         dalbcl=_j(dalbcl), ice_xls=_j(ice_xls), ice_xgw=_j(ice_xgw), oce_yls=_j(oce_yls),
         lp=lp, scalars=scalars,
+        ocean_full=ocean_full_consts,
+        veg_consts=veg_consts,
+        tpcore_geom=tpcore_geom,
+        lsg_consts=lsg_consts,
+        lsg_cpl=lsg_cpl,
     )
 
     zeros_lh = jnp.zeros((nlep, nhor), dtype=jnp.float64)
@@ -924,6 +1114,10 @@ def init_plasim(
         oce_ysst=_j(oce_ysst), oce_ymld=_j(oce_ymld),
         sea_dsst=_j(sea_dsst), sea_dts=_j(sea_dts), sea_dqs=_j(sea_dqs), dmld=_j(dmld),
         dicec=_j(dicec), diced=_j(diced), dsmelt=zeros_h, dsndch=zeros_h,
+        oce_deep_t=oce_deep_t,
+        veg_state=veg_state,
+        tracer_state=tracer_state,
+        lsg_state=lsg_state,
     )
 
     if warmup and cfg.nkits > 0:

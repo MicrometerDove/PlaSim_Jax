@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plasim-jax"
-version = "0.3.0"
+version = "0.4.0"
 description = "Standalone GPU-accelerated Planet Simulator (PlaSim) GCM in JAX"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -18,4 +18,4 @@ dependencies = [
 include = ["plasim_jax*"]
 
 [tool.setuptools.package-data]
-plasim_jax = ["data/*/*.sra"]
+plasim_jax = ["data/*/*.sra", "data/lsg/*.npz"]

@@ -194,6 +194,65 @@ class PlasimConfig:
     cicemin: float = 0.5
     ocean_mld: float = 50.0
 
+    # Extended Ocean / Sea-Ice forcing modes (oceanmod_nl & icemod_nl)
+    nocean: int = 1                # 1=slab mixed-layer, 0=prescribed AMIP SST (0169)
+    nice: int = 1                  # 1=prognostic sea-ice, 0=prescribed clim sea-ice (0210/0211)
+    nsnow: int = 1                 # 1=snow on sea-ice, 0=disable snow on sea-ice
+    ntskin: int = 1                # 1=prognostic sea-ice skin temp, 0=skip skintemp
+    nfluko_ocean: int = 0          # 0=off, 1=prescribed Q-flux (0903), 2=Newtonian restoring
+    taunc_ocean: float = 0.0       # restoring timescale [days] (nfluko_ocean=2)
+    nfluko_ice: int = 0            # 0=off, 1=prescribed Q-flux (0709), 2=Newtonian restoring
+    taunc_ice: float = 0.0         # restoring timescale [days] (nfluko_ice=2)
+    nhdiff_ocean: int = 0          # 1=enable 100-substep ocean horizontal heat diffusion (hdiffo)
+    hdiffk: Tuple[float, ...] = (1.0e3,)
+    nlev_oce: int = 1              # >1 enables multi-layer slab ocean + semi-implicit vdiffo
+    dlayer: Tuple[float, ...] = (50.0,)
+    vdiffkl: Tuple[float, ...] = (1.0e-4,)
+    nperpetual_ocean: int = 0      # perpetual day-of-year for ocean climatologies
+    nperpetual_ice: int = 0        # perpetual day-of-year for sea-ice climatologies
+
+    # SIMBA Dynamic Vegetation (plasim_nl, landmod_nl, vegmod_nl)
+    nveg: int = 0                  # 0=off, 1=diagnostic SIMBA, 2=interactive two-way SIMBA
+    ncveg: int = 1                 # vegetation carbon timestep accelerator
+    rlue: float = 3.4e-10          # light use efficiency [kg C / J]
+    co2conv: float = 8.3e-4        # water-limited GPP conversion factor
+    tau_veg: float = 10.0          # vegetation biomass turnover time [years]
+    tau_soil: float = 42.0         # soil carbon turnover time [years]
+    rnbiocats: float = 0.0         # >=2.0 discretizes forest/soil cover into N biome classes
+    forgrow: float = 1.0           # initial dgrow fraction
+    rinidagg: float = 0.5          # initial above-ground allocation fraction dagg
+    rinidsc: float = 1.0           # initial stomatal conductance factor dsc
+    rinidmr: float = 2.0           # initial max vegetation roughness length dmr [m]
+    rinisoil: float = 0.0          # initial soil carbon pool [kg C / m^2]
+    riniveg: float = 0.0           # initial vegetation carbon pool [kg C / m^2]
+
+    # TPCORE FFSL Advection & Passive Tracers (tracermod.f90 / tpcore.f90)
+    nsela: int = 0                 # >0 enables TPCORE FFSL 3D tracer advection
+    nqspec: int = 1                # 1=spectral q (sq), 0=grid-point q advected by TPCORE tracer 0
+    ntrace: int = 1                # number of 3D tracers when nsela > 0
+    ffsl_iord: int = 2             # E-W order: 1=upwind, 2=van Leer, 3..6=PPM
+    ffsl_jord: int = 2             # N-S order: 1=upwind, 2=van Leer
+    ffsl_kord: int = 3             # Vertical PPM order: 3=monotonic, 4=semi-mono, 5=pos-def, 6=unconst
+    ffsl_cnst: int = 1             # 1=constant-preserving (delp2), 2=mass-conserving (delp2dyn)
+    ffsl_zcross: bool = True       # pass horizontally updated qz to FZPPM
+    ffsl_mfct: bool = False        # 3D Zalesak MFCT antidiffusive limiter
+    ffsl_fill: bool = False        # 3D negative mass filler
+
+    # LSG 3D Dynamic Ocean Coupling (oceanmod_nl, lsg/dat/input, cpl_namelist)
+    nlsg: int = 0                  # 0=off, 1=flux-coupled LSG 3D ocean, 2=direct heat-flux/SST LSG
+    naomod: int = 320              # atmosphere steps per LSG coupling step (320 = 10 days at T21)
+    lsg_kiterm: int = 8            # QUICK advection-diffusion sub-cycles per LSG step
+    lsg_nroffc: int = 1            # runoff routing: 0=local, 1=global mean, 2=basin avg, 3=basin redist
+    lsg_nflsst: int = 0            # 1=apply SST flux correction from flukofile
+    lsg_nfltau: int = 0            # 1=apply wind-stress flux correction
+    lsg_nflice: int = 0            # 1=apply sea-ice flux correction
+    lsg_nflfresh: int = 0          # 1=apply freshwater flux correction
+    lsg_nfloheat: int = 0          # 1=apply deep-ocean heat flux correction
+    lsg_cfacsst: float = 1.0       # SST coupling factor (1.0 = 100% PlaSim)
+    lsg_cfacice: float = 1.0       # sea-ice coupling factor
+    lsg_cfactau: float = 1.0       # wind-stress coupling factor
+    lsg_cfacfresh: float = 1.0     # freshwater coupling factor
+
     # Cold-start parameters
     nkits: int = 3
     kick: int = 1
@@ -296,6 +355,20 @@ class PlasimConfig:
     def earth(cls, resolution: str = "T21", nlev: int = 10, **overrides) -> "PlasimConfig":
         """Standard Earth preset (upstream ``p_earth.f90``)."""
         return cls._build_with_resolution(resolution, nlev, planet="earth", **overrides)
+
+    @classmethod
+    def earth_lsg(cls, nlev: int = 10, *, nlsg: int = 1, naomod: int = 320, **overrides) -> "PlasimConfig":
+        """Earth coupled to the 3D Hamburg LSG dynamic ocean (T21, 360-day calendar)."""
+        defaults = dict(
+            planet="earth",
+            nlsg=int(nlsg),
+            naomod=int(naomod),
+            n_days_per_year=360,
+            n_days_per_month=30,
+            ocean_mld=50.0,
+        )
+        defaults.update(overrides)
+        return cls._build_with_resolution("T21", nlev, **defaults)
 
     @classmethod
     def mars(cls, resolution: str = "T21", nlev: int = 10, **overrides) -> "PlasimConfig":
@@ -480,6 +553,41 @@ class PlasimConfig:
         noromax = self.ntru if self.noromax is None else self.noromax
         iyrbp = (1950 - self.n_start_year) if self.iyrbp is None else self.iyrbp
 
+        # SIMBA disabled on aquaplanets (plasim.f90:1008)
+        nveg = 0 if self.naqua != 0 else int(self.nveg)
+
+        # Multi-layer slab ocean arrays normalized to length nlev_oce
+        nlev_oce = max(1, int(self.nlev_oce))
+        if len(self.dlayer) == nlev_oce:
+            dlayer = tuple(float(x) for x in self.dlayer)
+        elif len(self.dlayer) == 1:
+            dlayer = (float(self.ocean_mld if self.dlayer[0] == 50.0 else self.dlayer[0]),) * nlev_oce
+        else:
+            raise ValueError(f"dlayer length ({len(self.dlayer)}) must equal nlev_oce ({nlev_oce})")
+        if len(self.hdiffk) == nlev_oce:
+            hdiffk = tuple(float(x) for x in self.hdiffk)
+        elif len(self.hdiffk) == 1:
+            hdiffk = (float(self.hdiffk[0]),) * nlev_oce
+        else:
+            raise ValueError(f"hdiffk length ({len(self.hdiffk)}) must equal nlev_oce ({nlev_oce})")
+        if len(self.vdiffkl) == nlev_oce:
+            vdiffkl = tuple(float(x) for x in self.vdiffkl)
+        elif len(self.vdiffkl) == 1:
+            vdiffkl = (float(self.vdiffkl[0]),) * nlev_oce
+        else:
+            raise ValueError(f"vdiffkl length ({len(self.vdiffkl)}) must equal nlev_oce ({nlev_oce})")
+
+        # Validate TPCORE / LSG requirements
+        if self.nsela > 0 and self.nlev < 6:
+            raise ValueError(f"TPCORE/FFSL (nsela > 0) requires nlev >= 6 (got {self.nlev})")
+        if self.nsela > 0 and self.ntrace < 1:
+            raise ValueError(f"ntrace must be >= 1 when nsela > 0 (got {self.ntrace})")
+        if self.nlsg > 0:
+            if self.nlat != 32:
+                raise ValueError(f"Coupled LSG 3D ocean currently requires T21 (nlat=32, got nlat={self.nlat})")
+            if n_days_per_year != 360:
+                raise ValueError(f"Coupled LSG requires n_days_per_year=360 (got {n_days_per_year})")
+
         return replace(
             self,
             mpstep=mpstep,
@@ -492,6 +600,11 @@ class PlasimConfig:
             sigh=sigh,
             ndcycle=ndcycle,
             wsmax=wsmax,
+            nveg=nveg,
+            nlev_oce=nlev_oce,
+            dlayer=dlayer,
+            hdiffk=hdiffk,
+            vdiffkl=vdiffkl,
             nhdiff=nhdiff,
             ndel=ndel,
             tdissd_days=tdissd_days,

@@ -43,7 +43,7 @@ def dyn_calcgp_core(
     if nqspec == 1:
         zq = jnp.maximum(gq_a / gp_safe[None, :], 0.0)
     else:
-        zq = jnp.zeros_like(gq_a)
+        zq = jnp.maximum(gq_a, 0.0)
 
     tfac = (gt_a + t0_a[:, None]) * (1.0 + (1.0 / rdbrv_safe - 1.0) * zq)
     ztv1 = tfac - t0_a[:, None]

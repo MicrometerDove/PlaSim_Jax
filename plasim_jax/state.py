@@ -1,7 +1,7 @@
 """Resolution-general JAX PyTree containers for PlaSim-JAX."""
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -183,6 +183,66 @@ class PlasimScalars(NamedTuple):
     xmaxd: jax.Array
     thicec: jax.Array
     cicemin: jax.Array
+    # Extended ocean/ice & SIMBA vegetation scalars
+    co2: jax.Array
+    rlue: jax.Array
+    co2conv: jax.Array
+    tau_veg_sec: jax.Array
+    tau_soil_sec: jax.Array
+    rnbiocats: jax.Array
+    ncveg: jax.Array
+    taunc_ocean_sec: jax.Array
+    taunc_ice_sec: jax.Array
+
+
+class OceanFullConsts(NamedTuple):
+    """Static climatologies, Q-flux tables, and diffusion metrics for extended ocean/ice modes."""
+    yclsst: jax.Array         # (14, nhor) clim SST [K] (>= tfreeze)
+    xclsst: jax.Array         # (14, nhor) clim SST [K] (raw for icemod)
+    xclicec: jax.Array        # (14, nhor) clim sea-ice cover
+    xcliced: jax.Array        # (14, nhor) clim sea-ice thickness [m]
+    xflxice: jax.Array        # (14, nhor) prescribed sea-ice Q-flux (0709) [W/m^2]
+    yfsst: jax.Array          # (14, nhor) prescribed ocean Q-flux (0903) [W/m^2]
+    ymld_layers: jax.Array    # (nlev_oce, nhor) layer thicknesses [m]
+    hdiffk: jax.Array         # (nlev_oce,) horizontal diffusivities [m^2/s]
+    vdiffk: jax.Array         # (max(1, nlev_oce-1),) vertical interface diffusivities [m^2/s]
+    dlam: jax.Array           # scalar 2*pi/nlon
+    cphi: jax.Array           # (nlat,) cos(lat)
+    dphi: jax.Array           # (nlat-1,) lat[j+1] - lat[j]
+    cphih: jax.Array          # (nlat-1,) half-lat cos
+    dmue: jax.Array           # (nlat,) -gw[j]
+
+
+class VegConsts(NamedTuple):
+    """Static SIMBA vegetation parameters (simba.f90 + landmod 1730)."""
+    dz0climo: jax.Array       # (nhor,) topographic roughness length (code 1730) [m]
+    dagg: jax.Array           # (nhor,) above-ground growth allocation
+    dsc: jax.Array            # (nhor,) stomatal conductance factor
+    dmr: jax.Array            # (nhor,) max vegetation roughness [m]
+    dgrow: jax.Array          # (nhor,) growth fraction
+
+
+class VegState(NamedTuple):
+    """Prognostic SIMBA dynamic vegetation pools, land couplings, and diagnostics."""
+    dcveg: jax.Array          # (nhor,) vegetation biomass [kg C / m^2]
+    dcsoil: jax.Array         # (nhor,) soil carbon [kg C / m^2]
+    dlai: jax.Array           # (nhor,) leaf area index [m^2 / m^2]
+    dvsoil: jax.Array         # (nhor,) vegetation soil cover [0..1]
+    dforest: jax.Array        # (nhor,) dynamic forest cover (used when nveg==2)
+    dwmax: jax.Array          # (nhor,) dynamic soil bucket capacity [m] (used when nveg==2)
+    agpp: jax.Array           # (nhor,) accumulated GPP
+    anpp: jax.Array           # (nhor,) accumulated NPP
+    agppl: jax.Array          # (nhor,) accumulated light-limited GPP
+    agppw: jax.Array          # (nhor,) accumulated water-limited GPP
+    anogrow: jax.Array        # (nhor,) accumulated non-growth carbon flux
+    aresh: jax.Array          # (nhor,) accumulated heterotrophic respiration
+    alitter: jax.Array        # (nhor,) accumulated litterfall
+
+
+class TracerState(NamedTuple):
+    """Prognostic grid-point moisture (nqspec==0) and TPCORE 3D passive tracers."""
+    dq_atm: jax.Array         # (nlev, nhor) atmospheric specific humidity (N->S)
+    dtrace: jax.Array         # (ntrace, nlev, nlat, nlon) S->N tracers (index 0 = q if nqspec==0)
 
 
 def make_scalars(**kwargs) -> PlasimScalars:
@@ -202,6 +262,7 @@ _CONST_ARRAY_FIELDS = (
     "darea", "duroff", "dvroff", "dalbcl",
     "ice_xls", "ice_xgw", "oce_yls",
     "lp", "scalars",
+    "ocean_full", "veg_consts", "tpcore_geom", "lsg_consts", "lsg_cpl",
 )
 
 
@@ -275,6 +336,12 @@ class PlasimConsts:
     # Pre-packed Legendre tensors & differentiable scalars
     lp: LegendrePack
     scalars: PlasimScalars
+    # Optional extended subsystem constants (None when disabled -> zero overhead)
+    ocean_full: Optional[OceanFullConsts] = None
+    veg_consts: Optional[VegConsts] = None
+    tpcore_geom: Optional[Any] = None
+    lsg_consts: Optional[Any] = None
+    lsg_cpl: Optional[Any] = None
 
     def tree_flatten(self):
         children = tuple(getattr(self, f) for f in _CONST_ARRAY_FIELDS)
@@ -348,6 +415,11 @@ class PlasimState(NamedTuple):
     diced: jax.Array          # (nhor,)
     dsmelt: jax.Array         # (nhor,)
     dsndch: jax.Array         # (nhor,)
+    # Optional extended subsystem states (None when disabled -> zero device memory/overhead)
+    oce_deep_t: Optional[jax.Array] = None       # (nlev_oce, nhor) when nlev_oce > 1
+    veg_state: Optional[VegState] = None         # when nveg > 0
+    tracer_state: Optional[TracerState] = None   # when nsela > 0 or nqspec == 0
+    lsg_state: Optional[Any] = None              # LSGState when nlsg > 0
 
 
 def _rf(path: Path, shape, dtype=np.float64) -> jax.Array:

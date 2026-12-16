@@ -165,9 +165,132 @@ def test_multiresolution_and_aquaplanet():
         assert bool(jnp.all(jnp.isfinite(s2.sp)))
 
 
+def test_ocean_ice_forcing_modes():
+    # 1. Prescribed AMIP SST & sea ice + perpetual ocean/ice + snow/skintemp toggles
+    c_amip, s_amip = init_plasim(
+        "T21", nlev=10, kick=0, nocean=0, nice=0,
+        nperpetual_ocean=80, nperpetual_ice=80, warmup=True,
+    )
+    s_amip2 = plasim_run(s_amip, c_amip, 4)
+    assert bool(jnp.all(jnp.isfinite(s_amip2.oce_ysst)))
+    assert bool(jnp.all(jnp.isfinite(s_amip2.ice_xiced)))
+
+    c_ns, s_ns = init_plasim("T21", nlev=10, kick=0, nsnow=0, ntskin=0, warmup=True)
+    s_ns2 = plasim_run(s_ns, c_ns, 2)
+    assert float(jnp.max(jnp.abs(s_ns2.ice_xsnow))) == 0.0
+
+    # 2. Multi-layer deep ocean (3L) + hdiffo + Newtonian restoring + lossless restart
+    c_oce, s_oce = init_plasim(
+        "T21", nlev=10, kick=0,
+        nlev_oce=3, dlayer=(50.0, 100.0, 200.0),
+        vdiffkl=(1.0e-4, 1.0e-4, 1.0e-4),
+        nhdiff_ocean=1, hdiffk=(1.0e3, 1.0e3, 1.0e3),
+        nfluko_ocean=2, taunc_ocean=30.0,
+        nfluko_ice=2, taunc_ice=30.0,
+        warmup=True,
+    )
+    assert s_oce.oce_deep_t is not None and s_oce.oce_deep_t.shape == (3, 2048)
+    s_full = plasim_run(s_oce, c_oce, 6)
+    s_mid = plasim_run(s_oce, c_oce, 3)
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt = save_restart(Path(tmp) / "oce3.npz", s_mid, c_oce)
+        c_r, s_r = load_restart(ckpt)
+        s_cont = plasim_run(s_r, c_r, 3)
+        assert float(jnp.max(jnp.abs(s_cont.oce_deep_t - s_full.oce_deep_t))) == 0.0
+        assert float(jnp.max(jnp.abs(s_cont.st - s_full.st))) == 0.0
+
+    # 3. Prescribed custom Q-flux arrays (nfluko=1)
+    yfsst_custom = np.full((14, 2048), 5.0, dtype=np.float64)
+    c_qf, s_qf = init_plasim(
+        "T21", nlev=10, kick=0, nfluko_ocean=1, yfsst=yfsst_custom, warmup=True,
+    )
+    s_qf2 = plasim_run(s_qf, c_qf, 2)
+    assert bool(jnp.all(jnp.isfinite(s_qf2.oce_ysst)))
+
+
+def test_simba_vegetation_and_tpcore_tracers():
+    # 1. SIMBA diagnostic (nveg=1) and interactive (nveg=2) + lossless restart
+    c_v1, s_v1 = init_plasim("T21", nlev=10, kick=0, nveg=1, warmup=True)
+    s_v1_end = plasim_run(s_v1, c_v1, 4)
+    assert s_v1_end.veg_state is not None
+    assert float(jnp.max(s_v1_end.veg_state.dcveg)) > 0.0
+
+    c_v2, s_v2 = init_plasim("T21", nlev=10, kick=0, nveg=2, warmup=True)
+    s_v2_full = plasim_run(s_v2, c_v2, 6)
+    s_v2_mid = plasim_run(s_v2, c_v2, 3)
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt = save_restart(Path(tmp) / "simba2.npz", s_v2_mid, c_v2)
+        c_r, s_r = load_restart(ckpt)
+        s_v2_cont = plasim_run(s_r, c_r, 3)
+        assert float(jnp.max(jnp.abs(s_v2_cont.veg_state.dcveg - s_v2_full.veg_state.dcveg))) == 0.0
+        assert float(jnp.max(jnp.abs(s_v2_cont.st - s_v2_full.st))) == 0.0
+
+    # 2. TPCORE FFSL grid-point moisture + multi-tracer (ntrace=3, MFCT + fill) + restart
+    lat = np.linspace(-1.0, 1.0, 32)[None, :, None]
+    lon = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)[None, None, :]
+    init_tr = np.zeros((3, 10, 32, 64), dtype=np.float64)
+    init_tr[1] = 1.0  # constant field preserved by ffsl_cnst=1
+    init_tr[2] = np.maximum(0.0, np.cos(lon) * (1.0 - lat * lat))
+    c_tr, s_tr = init_plasim(
+        "T21", nlev=10, kick=0,
+        nsela=1, nqspec=0, ntrace=3, ffsl_mfct=True, ffsl_fill=True,
+        initial_tracers=init_tr, warmup=True,
+    )
+    s_tr_full = plasim_run(s_tr, c_tr, 6)
+    tr_fin = np.asarray(s_tr_full.tracer_state.dtrace)
+    assert np.all(np.isfinite(tr_fin))
+    assert float(np.max(np.abs(tr_fin[1] - 1.0))) < 1e-12
+    assert float(np.min(tr_fin[2])) >= -1e-15
+
+    s_tr_mid = plasim_run(s_tr, c_tr, 3)
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt = save_restart(Path(tmp) / "tpcore.npz", s_tr_mid, c_tr)
+        c_r, s_r = load_restart(ckpt)
+        s_tr_cont = plasim_run(s_r, c_r, 3)
+        assert float(jnp.max(jnp.abs(s_tr_cont.tracer_state.dtrace - s_tr_full.tracer_state.dtrace))) == 0.0
+        assert float(jnp.max(jnp.abs(s_tr_cont.tracer_state.dq_atm - s_tr_full.tracer_state.dq_atm))) == 0.0
+
+
+def test_lsg_3d_ocean_coupling():
+    # 1. Coupled LSG 3D ocean (nlsg=1, flux coupling) across 1 full LSG coupling step + restart
+    cfg1 = PlasimConfig.earth_lsg(kick=0, nlsg=1, naomod=32)
+    c1, s1 = init_plasim(config=cfg1, warmup=True)
+    s1_fin = plasim_run(s1, c1, 32)
+    assert s1_fin.lsg_state is not None
+    assert int(s1_fin.lsg_state.nt) == 1
+    assert float(jnp.max(jnp.abs(s1_fin.lsg_state.yfldo))) > 1.0
+    assert all(bool(jnp.all(jnp.isfinite(x))) for x in jax.tree_util.tree_leaves(s1_fin))
+
+    # Bit-for-bit restart across LSG accumulator state
+    s_full = plasim_run(s1, c1, 6)
+    s_mid = plasim_run(s1, c1, 3)
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt = save_restart(Path(tmp) / "lsg.npz", s_mid, c1)
+        c_r, s_r = load_restart(ckpt)
+        s_cont = plasim_run(s_r, c_r, 3)
+        assert float(jnp.max(jnp.abs(s_cont.lsg_state.t - s_full.lsg_state.t))) == 0.0
+        assert float(jnp.max(jnp.abs(s_cont.lsg_state.acc_taux - s_full.lsg_state.acc_taux))) == 0.0
+        assert float(jnp.max(jnp.abs(s_cont.st - s_full.st))) == 0.0
+
+    # 2. Direct heat-flux / SST coupling (nlsg=2)
+    cfg2 = PlasimConfig.earth_lsg(kick=0, nlsg=2, naomod=32)
+    c2, s2 = init_plasim(config=cfg2, warmup=True)
+    s2_fin = plasim_run(s2, c2, 32)
+    assert int(s2_fin.lsg_state.nt) == 1
+    assert float(jnp.max(jnp.abs(s2_fin.lsg_state.yfldo))) == 0.0
+    assert all(bool(jnp.all(jnp.isfinite(x))) for x in jax.tree_util.tree_leaves(s2_fin))
+
+
 if __name__ == "__main__":
-    test_config_resolution_and_planet_defaults()
-    test_t21_l10_standalone_vmap_restart_and_netcdf()
-    test_diurnal_perpetual_custom_sigma_and_planets()
-    test_multiresolution_and_aquaplanet()
+    for _fn in (
+        test_config_resolution_and_planet_defaults,
+        test_t21_l10_standalone_vmap_restart_and_netcdf,
+        test_diurnal_perpetual_custom_sigma_and_planets,
+        test_multiresolution_and_aquaplanet,
+        test_ocean_ice_forcing_modes,
+        test_simba_vegetation_and_tpcore_tracers,
+        test_lsg_3d_ocean_coupling,
+    ):
+        _fn()
+        print(f"  [PASS] {_fn.__name__}", flush=True)
     print("ALL PORTABLE STANDALONE TESTS PASSED!")
